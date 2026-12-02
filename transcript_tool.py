@@ -264,22 +264,62 @@ def _upload_file(key, name, data, mime, say):
         raise GeminiError(0, f"network problem: {e}")
 
 
-def _transcribe_once(key, model, name, data, mime, say, uploaded, prior=""):
+def _audio_part(key, name, data, mime, say, uploaded):
     import base64
     if len(data) <= _INLINE_LIMIT:
-        part = {"inlineData": {"mimeType": mime, "data": base64.b64encode(data).decode()}}
-    else:
-        if "uri" not in uploaded:
-            uploaded["uri"], uploaded["name"] = _upload_file(key, name, data, mime, say)
-        part = {"fileData": {"mimeType": mime, "fileUri": uploaded["uri"]}}
-    contents = [{"role": "user", "parts": [part, {"text": TRANSCRIBE_PROMPT}]}]
-    if prior:   # continuation: show the model what it has already written
-        contents += [{"role": "model", "parts": [{"text": prior}]},
-                     {"role": "user", "parts": [{"text": "Your transcript stopped before the end of the audio. Continue from exactly "
-                                                          "where you stopped, with the next words spoken after the last words above. "
-                                                          "Do not repeat anything already written. If the audio has ended, reply only: [END]"}]}]
-    body = {"contents": contents, "generationConfig": {"temperature": 0, "maxOutputTokens": 65536}}
-    say(f"Transcribing {name} with {model}...")
+        return {"inlineData": {"mimeType": mime, "data": base64.b64encode(data).decode()}}
+    if "uri" not in uploaded:
+        uploaded["uri"], uploaded["name"] = _upload_file(key, name, data, mime, say)
+    return {"fileData": {"mimeType": mime, "fileUri": uploaded["uri"]}}
+
+
+def _mmss(sec):
+    sec = int(sec)
+    return f"{sec // 60:02d}:{sec % 60:02d}"
+
+
+def audio_seconds(key, model, part):
+    """Length of the audio, from Google's own token count (32 tokens per second). 0 if it cannot be told."""
+    try:
+        r = requests.post(f"{API_BASE}/models/{model}:countTokens", headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                          json={"contents": [{"parts": [part]}]}, timeout=120)
+        if r.status_code == 200:
+            return r.json().get("totalTokens", 0) / AUDIO_TOKENS_PER_SEC
+    except requests.RequestException:
+        pass
+    return 0
+
+
+def collapse_loops(text, n=40):
+    """Models sometimes get stuck and repeat the same passage thousands of times. A passage of n words that shows up a 3rd time is a
+    loop: the text is cut where the 2nd copy starts, so one clean copy is kept. Normal repeated phrases are far shorter and are never cut.
+    -> (clean text, True if a loop was found)."""
+    words = text.split()
+    if len(words) < n * 3:
+        return text.strip(), False
+    norm = [re.sub(r"[^a-z0-9]", "", w.lower()) for w in words]
+    seen = {}
+    for i in range(len(words) - n + 1):
+        k = tuple(norm[i:i + n])
+        if k in seen:
+            seen[k].append(i)
+            if len(seen[k]) >= 3:
+                return " ".join(words[:seen[k][1]]).strip(), True
+        else:
+            seen[k] = [i]
+    return text.strip(), False
+
+
+def _transcribe_once(key, model, name, data, mime, say, uploaded, win=None, max_out=65536, part=None):
+    part = part or _audio_part(key, name, data, mime, say, uploaded)
+    prompt = TRANSCRIBE_PROMPT
+    if win:
+        prompt += (f"\n\nIMPORTANT: transcribe ONLY the speech from {_mmss(win[0])} to {_mmss(win[1])} of this recording (times measured "
+                   "from the very start of the audio). Do not transcribe anything before or after that range. Start with the first word spoken "
+                   f"at {_mmss(win[0])} and stop after the last word spoken before {_mmss(win[1])}.")
+    body = {"contents": [{"role": "user", "parts": [part, {"text": prompt}]}],
+            "generationConfig": {"temperature": 0, "maxOutputTokens": max_out}}
+    say(f"Transcribing {name}" + (f" ({_mmss(win[0])}-{_mmss(win[1])})" if win else "") + f" with {model}...")
     try:
         r = requests.post(f"{API_BASE}/models/{model}:generateContent",
                           headers={"x-goog-api-key": key, "Content-Type": "application/json"}, json=body, timeout=1800)
@@ -291,25 +331,29 @@ def _transcribe_once(key, model, name, data, mime, say, uploaded, prior=""):
     text = "".join(p.get("text", "") for p in cand.get("content", {}).get("parts", []))
     if not text.strip():
         raise GeminiError(200, f"no speech returned (finishReason={cand.get('finishReason')}).")
-    secs = max(0, (r.json().get("usageMetadata", {}).get("promptTokenCount", 0) - 250)) / AUDIO_TOKENS_PER_SEC if not prior else 0
-    return text.strip(), cand.get("finishReason"), secs
+    return text.strip(), cand.get("finishReason")
+
+
+WINDOW_SECS = 480   # recordings longer than 8 minutes are transcribed one 8-minute window at a time
 
 
 def transcribe_audio(key, model, name, data, fallback="", on_status=None):
-    """Audio bytes -> (transcript text, warning). Retries busy errors, then tries the fallback model.
-    If the answer stops early (token limit, or far fewer words than the audio length suggests) it asks the model to continue."""
+    """Audio bytes -> (transcript text, warning).
+    - busy errors are retried, then the fallback model is tried;
+    - long audio is done in 8-minute windows so one answer can never run away (models can get stuck repeating themselves);
+    - repeated-sentence loops are cut out, and a looping window is retried with the other model."""
     import time
     say = on_status or (lambda m: None)
     mime = audio_mime(name)
     models = [model] + ([fallback] if fallback and fallback != model else [])
-    uploaded = {}
+    uploaded, warn = {}, ""
 
-    def attempt(prior=""):
+    def call(win, max_out, part, order):
         last = None
-        for mi, m in enumerate(models):
+        for mi, m in enumerate(order):
             for k in range(len(_WAITS) + 1):
                 try:
-                    return m, mi, _transcribe_once(key, m, name, data, mime, say, uploaded, prior)
+                    return m, _transcribe_once(key, m, name, data, mime, say, uploaded, win, max_out, part)
                 except GeminiError as e:
                     if e.status not in _RETRY_STATUS:
                         raise
@@ -317,26 +361,42 @@ def transcribe_audio(key, model, name, data, fallback="", on_status=None):
                     if k < len(_WAITS):
                         say(f"{m} is busy (error {e.status or 'network'}). Retrying in {_WAITS[k]}s...")
                         time.sleep(_WAITS[k])
-            if mi + 1 < len(models):
-                say(f"{m} still busy. Trying {models[mi + 1]}...")
+            if mi + 1 < len(order):
+                say(f"{m} still busy. Trying {order[mi + 1]}...")
         raise GeminiError(last.status, f"{last.args[0].split(': ', 1)[-1]} (still failing after retries. Try again in a few minutes.)")
 
     try:
-        m, mi, (text, finish, secs) = attempt()
-        warn = f"\nNote: {models[0]} was busy, so {m} transcribed {name}." if mi else ""
-        expected = secs / 60 * 90          # words, a deliberately low estimate (about 90 words/min)
-        for n in range(4):
-            short = expected and len(text.split()) < 0.6 * expected
-            if finish != "MAX_TOKENS" and not short:
-                break
-            say(f"{name}: transcript looks incomplete ({len(text.split())} words, audio is about {secs / 60:.0f} min). Asking for the rest ({n + 1}/4)...")
-            m2, _, (more, finish, _s) = attempt(text)
-            if not more or more.strip().upper().startswith("[END]") or len(more.split()) < 3:
-                break
-            text = text + "\n" + more
-        if finish == "MAX_TOKENS" or (expected and len(text.split()) < 0.6 * expected):
-            warn += (f"\nWARNING: {name} may still be incomplete ({len(text.split())} words for about {secs / 60:.0f} min of audio). "
-                     "Check the end of the transcript against the recording, or split the audio into shorter files.")
+        part = _audio_part(key, name, data, mime, say, uploaded)
+        secs = audio_seconds(key, models[0], part)
+        if secs and secs > WINDOW_SECS * 1.25:
+            wins = [(a, min(a + WINDOW_SECS, secs)) for a in range(0, int(secs), WINDOW_SECS)]
+        else:
+            wins = [None]
+        pieces = []
+        for wi, w in enumerate(wins, 1):
+            span = (w[1] - w[0]) if w else secs
+            max_out = int(max(3000, min(65536, span / 60 * 600 + 2000))) if span else 65536     # about 3x a normal speaking rate
+            if len(wins) > 1:
+                say(f"{name}: part {wi} of {len(wins)}")
+            best, ok = None, False
+            for order in (models, models[::-1] if len(models) > 1 else models):
+                m, (text, finish) = call(w, max_out, part, order)
+                clean, looped = collapse_loops(text)
+                if best is None or not looped:
+                    best = clean
+                if not looped:
+                    ok = True
+                    break
+                say(f"{name}: {m} got stuck repeating itself. Trying again with " + (models[::-1][0] if len(models) > 1 else "the same model") + "...")
+            if not ok:
+                warn += f"\nWARNING: {name}" + (f" part {wi}" if len(wins) > 1 else "") + " kept repeating itself. The repeated text was removed, so words may be missing there. Try another model for this step."
+            elif finish == "MAX_TOKENS":
+                warn += f"\nWARNING: {name}" + (f" part {wi}" if len(wins) > 1 else "") + " hit the length limit and may be cut off."
+            pieces.append(best)
+        text = "\n\n".join(pieces)
+        if secs and len(text.split()) < 0.4 * secs / 60 * 90:
+            warn += (f"\nWARNING: {name} has only {len(text.split())} words for about {secs / 60:.0f} minutes of audio. "
+                     "Part of the recording may be missing. Compare the end with the recording.")
         return text, warn
     finally:
         if uploaded.get("name"):                 # tidy up the uploaded copy on Google's side
@@ -346,14 +406,55 @@ def transcribe_audio(key, model, name, data, fallback="", on_status=None):
                 pass
 
 
-def transcribe_many(key, model, items, fallback="", on_status=None):
-    """items = [(name, bytes)] -> one combined transcript (files in name order, blank line between)."""
+ELEVEN_URL = "https://api.elevenlabs.io/v1/speech-to-text"
+ELEVEN_MODEL = "scribe_v2"
+
+
+def transcribe_elevenlabs(key, name, data, model_id=ELEVEN_MODEL, on_status=None):
+    """ElevenLabs Scribe: audio bytes -> (transcript text, warning). No audio events, no speaker labels, no timestamps."""
+    import time
+    say = on_status or (lambda m: None)
+    last = None
+    for k in range(len(_WAITS) + 1):
+        say(f"Transcribing {name} with ElevenLabs {model_id}..." if k == 0 else f"ElevenLabs is busy. Retry {k}...")
+        try:
+            r = requests.post(ELEVEN_URL, headers={"xi-api-key": key},
+                              data={"model_id": model_id, "tag_audio_events": "false", "diarize": "false", "timestamps_granularity": "none"},
+                              files={"file": (name, data, audio_mime(name))}, timeout=3600)
+        except requests.RequestException as e:
+            last = GeminiError(0, f"network problem: {e}")
+        else:
+            if r.status_code == 200:
+                text = (r.json().get("text") or "").strip()
+                if not text:
+                    raise GeminiError(200, "ElevenLabs returned no speech for that file.")
+                return text, ""
+            try:
+                d = r.json().get("detail", r.text[:300])
+                msg = d.get("message", d) if isinstance(d, dict) else d
+            except Exception:
+                msg = r.text[:300]
+            last = GeminiError(r.status_code, f"ElevenLabs: {msg}")
+            if r.status_code not in (0, 429, 500, 502, 503, 504):
+                raise last
+        if k < len(_WAITS):
+            time.sleep(_WAITS[k])
+    raise last
+
+
+def transcribe_many(key, model, items, fallback="", on_status=None, engine="gemini", eleven_key="", eleven_model=ELEVEN_MODEL):
+    """items = [(name, bytes)] -> one combined transcript (files in name order, blank line between).
+    engine = "gemini" (uses key/model/fallback) or "elevenlabs" (uses eleven_key)."""
     say = on_status or (lambda m: None)
     parts, warns = [], ""
     items = sorted(items, key=lambda x: x[0].lower())
     for i, (name, data) in enumerate(items, 1):
         prefix = f"[{i}/{len(items)}] " if len(items) > 1 else ""
-        text, warn = transcribe_audio(key, model, name, data, fallback, lambda m, p=prefix: say(p + m))
+        say2 = lambda m, p=prefix: say(p + m)
+        if engine == "elevenlabs":
+            text, warn = transcribe_elevenlabs(eleven_key, name, data, eleven_model, say2)
+        else:
+            text, warn = transcribe_audio(key, model, name, data, fallback, say2)
         parts.append(text)
         warns += warn
     return "\n\n".join(parts), warns
@@ -1134,6 +1235,8 @@ def run_gui():
     model_var = tk.StringVar(value=cfg.get("model", DEFAULT_MODEL))
     fallback_var = tk.StringVar(value=cfg.get("fallback_model", "gemini-3.6-flash"))
     remember = tk.BooleanVar(value=bool(cfg.get("api_key")))
+    eleven_var = tk.StringVar(value=cfg.get("eleven_key", ""))
+    audio_engine = tk.StringVar(value=cfg.get("audio_engine", "Gemini"))
     job = tk.StringVar(value="normal")
     want_word, want_excel = tk.BooleanVar(value=True), tk.BooleanVar(value=True)
     layout = tk.StringVar(value="standard")
@@ -1160,9 +1263,10 @@ def run_gui():
     ttk.Checkbutton(top, text="Remember key on this PC", variable=remember).grid(row=0, column=4, padx=6)
 
     def save_cfg():
-        data = {"model": model_var.get().strip(), "fallback_model": fallback_var.get().strip(), "out_dir": out_dir.get().strip(), "file_base": file_base.get().strip(), "method": method.get()}
+        data = {"model": model_var.get().strip(), "fallback_model": fallback_var.get().strip(), "out_dir": out_dir.get().strip(), "file_base": file_base.get().strip(), "method": method.get(), "audio_engine": audio_engine.get()}
         if remember.get():
             data["api_key"] = key_var.get().strip()
+            data["eleven_key"] = eleven_var.get().strip()
         try:
             CONFIG.write_text(json.dumps(data))
         except OSError:
@@ -1467,7 +1571,6 @@ def run_gui():
                        "Changes apply to the next export and are saved in keywords.json.").pack(fill="x", padx=8, pady=(0, 8))
         refresh()
     ttk.Button(jb, text="Y/N keywords...", command=open_kw).pack(side="left", padx=4)
-    ref_lbl.pack(side="left")
 
     nb = ttk.Notebook(root)
     nb.pack(fill="both", expand=True, padx=8, pady=6)
@@ -1494,15 +1597,19 @@ def run_gui():
     ttk.Button(rb, text="Load file...", command=load_txt).pack(side="left")
 
     def transcribe_files(paths):
+        use_el = audio_engine.get() == "ElevenLabs Scribe"
         k = get_key(key_var.get())
-        if not k:
+        ek = (eleven_var.get() or os.environ.get("ELEVENLABS_API_KEY", "")).strip()
+        if use_el and not ek:
+            return messagebox.showwarning("API key", "Enter your ElevenLabs API key next to the audio buttons first.")
+        if not use_el and not k:
             return messagebox.showwarning("API key", "Enter your Gemini API key at the top first.")
         if not paths:
             return messagebox.showinfo("Audio", "No audio files found.")
         total = sum(os.path.getsize(p) for p in paths) / 1048576
         if not messagebox.askyesno("Transcribe audio", f"Transcribe {len(paths)} audio file(s), {total:.1f} MB, with "
-                                   f"{model_var.get().strip()}?\n\nThe audio is sent to Google's Gemini API using your key "
-                                   "(free-tier keys may be used by Google to improve its products)."):
+                                   f"{'ElevenLabs Scribe' if use_el else model_var.get().strip()}?\n\nThe audio is sent to "
+                                   f"{'ElevenLabs' if use_el else 'the Gemini API'} using your key."):
             return
         save_cfg()
         status.set("Transcribing audio... (long recordings can take a few minutes)")
@@ -1511,7 +1618,8 @@ def run_gui():
             try:
                 items = [(os.path.basename(p), Path(p).read_bytes()) for p in paths]
                 text, warn = transcribe_many(k, model_var.get().strip(), items, fallback_var.get().strip(),
-                                             lambda m: root.after(0, lambda m=m: status.set(m)))
+                                             lambda m: root.after(0, lambda m=m: status.set(m)),
+                                             engine="elevenlabs" if use_el else "gemini", eleven_key=ek)
 
                 def done():
                     cur = t_raw.get("1.0", "end").strip()
@@ -1534,7 +1642,11 @@ def run_gui():
         d = filedialog.askdirectory(title="Choose a folder of audio files")
         if d:
             transcribe_files([str(p) for p in sorted(Path(d).iterdir()) if p.is_file() and is_audio(p.name)])
-    ttk.Button(rb, text="Transcribe audio file(s)...", command=pick_audio_files).pack(side="left", padx=(14, 4))
+    ttk.Label(rb, text="Audio engine").pack(side="left", padx=(14, 4))
+    ttk.Combobox(rb, textvariable=audio_engine, values=["Gemini", "ElevenLabs Scribe"], width=16, state="readonly").pack(side="left")
+    ttk.Label(rb, text="ElevenLabs key").pack(side="left", padx=(8, 2))
+    ttk.Entry(rb, textvariable=eleven_var, show="*", width=18).pack(side="left")
+    ttk.Button(rb, text="Transcribe audio file(s)...", command=pick_audio_files).pack(side="left", padx=(10, 4))
     ttk.Button(rb, text="Transcribe audio folder...", command=pick_audio_folder).pack(side="left")
 
     bot = ttk.LabelFrame(root, text="Output", padding=6)

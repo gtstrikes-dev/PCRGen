@@ -24,3 +24,6 @@ Local rules mode needs no key. Never commit your key to GitHub.
 Edit the tables in the sidebar, then press **Save replacement words** / **Save keywords**. Saved lists survive a browser refresh.
 To also survive app reboots/redeploys, add to Streamlit Secrets: `GITHUB_TOKEN = "..."` (a GitHub token with only the *gist* scope).
 On first save the app creates a private gist and shows a `GIST_ID = "..."` line; add that to Secrets too.
+
+## ElevenLabs audio engine (optional)
+Add `ELEVENLABS_API_KEY = "..."` under Secrets, reboot, then pick "ElevenLabs Scribe" in the audio box. Never put the key in GitHub.

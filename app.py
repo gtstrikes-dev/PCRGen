@@ -211,17 +211,25 @@ if tf is not None and st.session_state.get("_tr_loaded") != (tf.name, tf.size):
 with st.expander("Or transcribe audio with Gemini (uses the same API key)"):
     auds = st.file_uploader("Audio file(s): mp3, wav, m4a, aac, ogg, flac, aiff, webm, mp4, amr", type=[e.lstrip(".") for e in t.AUDIO_EXTS],
                             accept_multiple_files=True, key="aud_up")
-    st.caption("Audio is sent to Google's Gemini API with your key. Files over about 12 MB are uploaded via the Files API and deleted afterwards. "
-               "Streamlit's default upload limit is 200 MB per file.")
+    eleven_key = secret("ELEVENLABS_API_KEY")
+    engine = st.radio("Audio engine", ["Gemini", "ElevenLabs Scribe"], horizontal=True, key="aud_engine",
+                      index=1 if eleven_key else 0)
+    use_el = engine == "ElevenLabs Scribe"
+    st.caption(("Audio is sent to ElevenLabs with ELEVENLABS_API_KEY from Secrets. " if use_el else
+                "Audio is sent to Google's Gemini API with your key. Files over about 12 MB are uploaded via the Files API and deleted afterwards. ")
+               + "Streamlit's default upload limit is 200 MB per file.")
     if st.button("Transcribe audio into the box below", disabled=not auds):
-        if not key:
+        if use_el and not eleven_key:
+            st.error("ELEVENLABS_API_KEY is not set. Add it under the app's Secrets (Settings > Secrets), then reboot the app.")
+        elif not use_el and not key:
             st.error("GEMINI_API_KEY is not set. Add it under the app's Secrets.")
         else:
             try:
                 with st.spinner("Transcribing... long recordings can take a few minutes"):
                     ph = st.empty()
                     txt, warn = t.transcribe_many(key, model.strip(), [(a.name, a.getvalue()) for a in auds],
-                                                  secret("GEMINI_FALLBACK_MODEL", "gemini-3.6-flash"), lambda m: ph.info(m))
+                                                  secret("GEMINI_FALLBACK_MODEL", "gemini-3.6-flash"), lambda m: ph.info(m),
+                                                  engine="elevenlabs" if use_el else "gemini", eleven_key=eleven_key)
                     ph.empty()
                 cur = st.session_state.get("raw", "").strip()
                 st.session_state["raw"] = (cur + "\n\n" if cur else "") + txt
