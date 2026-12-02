@@ -172,6 +172,29 @@ if tf is not None and st.session_state.get("_tr_loaded") != (tf.name, tf.size):
         st.session_state["_tr_loaded"] = (tf.name, tf.size)
     except Exception as e:
         st.error(f"Could not read that file: {e}")
+with st.expander("Or transcribe audio with Gemini (uses the same API key)"):
+    auds = st.file_uploader("Audio file(s): mp3, wav, m4a, aac, ogg, flac, aiff, webm, mp4, amr", type=[e.lstrip(".") for e in t.AUDIO_EXTS],
+                            accept_multiple_files=True, key="aud_up")
+    st.caption("Audio is sent to Google's Gemini API with your key. Files over about 12 MB are uploaded via the Files API and deleted afterwards. "
+               "Streamlit's default upload limit is 200 MB per file.")
+    if st.button("Transcribe audio into the box below", disabled=not auds):
+        if not key:
+            st.error("GEMINI_API_KEY is not set. Add it under the app's Secrets.")
+        else:
+            try:
+                with st.spinner("Transcribing... long recordings can take a few minutes"):
+                    ph = st.empty()
+                    txt, warn = t.transcribe_many(key, model.strip(), [(a.name, a.getvalue()) for a in auds],
+                                                  secret("GEMINI_FALLBACK_MODEL", "gemini-3.6-flash"), lambda m: ph.info(m))
+                    ph.empty()
+                cur = st.session_state.get("raw", "").strip()
+                st.session_state["raw"] = (cur + "\n\n" if cur else "") + txt
+                st.session_state["aud_msg"] = "Audio transcribed into the Raw transcript box. Read it through, fix names and numbers, then Process." + warn
+                st.rerun()
+            except Exception as e:
+                st.error(str(e))
+    if st.session_state.get("aud_msg"):
+        st.success(st.session_state.pop("aud_msg"))
 raw = st.text_area("Raw transcript", height=300, key="raw")
 
 if st.button("1. Process transcript", type="primary"):

@@ -196,6 +196,144 @@ def call_gemini(key, model, system_prompt, transcript, fallback="", on_status=No
                       f"{' and the fallback model' if len(models) > 1 else ''}. Try again in a few minutes.)")
 
 
+# ------------------------------------------------------------------ audio -> transcript (Gemini)
+AUDIO_TYPES = "*.mp3 *.wav *.m4a *.aac *.ogg *.oga *.opus *.flac *.aiff *.aif *.webm *.mp4 *.wma *.amr *.3gp"
+AUDIO_EXTS = tuple(x[1:] for x in AUDIO_TYPES.split())
+_AUDIO_MIME = {".mp3": "audio/mp3", ".wav": "audio/wav", ".m4a": "audio/mp4", ".aac": "audio/aac", ".ogg": "audio/ogg",
+               ".oga": "audio/ogg", ".opus": "audio/ogg", ".flac": "audio/flac", ".aiff": "audio/aiff",
+               ".aif": "audio/aiff", ".webm": "audio/webm", ".mp4": "audio/mp4", ".wma": "audio/x-ms-wma",
+               ".amr": "audio/amr", ".3gp": "audio/3gpp"}
+_INLINE_LIMIT = 12 * 1024 * 1024   # bigger files go through the Files API
+
+TRANSCRIBE_PROMPT = """Transcribe this audio recording exactly as spoken. It is a property inspector dictating an inventory / condition report.
+Rules:
+- Verbatim and in the same order. Do NOT summarise, reorder, correct grammar, add or leave out anything.
+- Keep spoken navigation exactly as said (e.g. "go back to the kitchen", "back to the door").
+- Write numbers as they are spoken (e.g. "two", "one metre twenty").
+- Fix only obvious phonetic mis-hearings of product or trade names (Daikin, Rheem, Clipsal, Diamond Grille, downpipe, Colorbond, Hills Hoist).
+- Plain text only: full stops and paragraph breaks where the speaker pauses. No timestamps, no speaker labels, no headings, no markdown.
+- If a passage cannot be understood write [inaudible]."""
+
+
+def audio_mime(name):
+    ext = os.path.splitext(name)[1].lower()
+    return _AUDIO_MIME.get(ext, "audio/mpeg")
+
+
+def is_audio(name):
+    return name.lower().endswith(AUDIO_EXTS)
+
+
+def _fail(r):
+    try:
+        msg = r.json()["error"]["message"]
+    except Exception:
+        msg = r.text[:300]
+    raise GeminiError(r.status_code, msg)
+
+
+def _upload_file(key, name, data, mime, say):
+    """Files API resumable upload. -> (file_uri, file_name)."""
+    import time
+    try:
+        r = requests.post("https://generativelanguage.googleapis.com/upload/v1beta/files",
+                          headers={"x-goog-api-key": key, "X-Goog-Upload-Protocol": "resumable",
+                                   "X-Goog-Upload-Command": "start", "X-Goog-Upload-Header-Content-Length": str(len(data)),
+                                   "X-Goog-Upload-Header-Content-Type": mime, "Content-Type": "application/json"},
+                          json={"file": {"display_name": name[:100]}}, timeout=60)
+        if r.status_code != 200 or not r.headers.get("x-goog-upload-url"):
+            _fail(r)
+        say(f"Uploading {name} ({len(data) / 1048576:.1f} MB)...")
+        r = requests.post(r.headers["x-goog-upload-url"],
+                          headers={"Content-Length": str(len(data)), "X-Goog-Upload-Offset": "0",
+                                   "X-Goog-Upload-Command": "upload, finalize"}, data=data, timeout=1800)
+        if r.status_code != 200:
+            _fail(r)
+        f = r.json()["file"]
+        for _ in range(90):                       # wait until the file is processed
+            if f.get("state", "ACTIVE") == "ACTIVE":
+                return f["uri"], f["name"]
+            if f.get("state") == "FAILED":
+                raise GeminiError(200, "Google could not process that audio file.")
+            time.sleep(2)
+            rr = requests.get(f"{API_BASE}/{f['name']}", headers={"x-goog-api-key": key}, timeout=30)
+            if rr.status_code == 200:
+                f = rr.json()
+        raise GeminiError(200, "Timed out waiting for Google to process the audio file.")
+    except requests.RequestException as e:
+        raise GeminiError(0, f"network problem: {e}")
+
+
+def _transcribe_once(key, model, name, data, mime, say, uploaded):
+    import base64
+    if len(data) <= _INLINE_LIMIT:
+        part = {"inlineData": {"mimeType": mime, "data": base64.b64encode(data).decode()}}
+    else:
+        if "uri" not in uploaded:
+            uploaded["uri"], uploaded["name"] = _upload_file(key, name, data, mime, say)
+        part = {"fileData": {"mimeType": mime, "fileUri": uploaded["uri"]}}
+    body = {"contents": [{"role": "user", "parts": [part, {"text": TRANSCRIBE_PROMPT}]}],
+            "generationConfig": {"temperature": 0, "maxOutputTokens": 65536}}
+    say(f"Transcribing {name} with {model}...")
+    try:
+        r = requests.post(f"{API_BASE}/models/{model}:generateContent",
+                          headers={"x-goog-api-key": key, "Content-Type": "application/json"}, json=body, timeout=1800)
+    except requests.RequestException as e:
+        raise GeminiError(0, f"network problem: {e}")
+    if r.status_code != 200:
+        _fail(r)
+    cand = (r.json().get("candidates") or [{}])[0]
+    text = "".join(p.get("text", "") for p in cand.get("content", {}).get("parts", []))
+    if not text.strip():
+        raise GeminiError(200, f"no speech returned (finishReason={cand.get('finishReason')}).")
+    warn = "\nWARNING: transcript hit the token limit and may be cut off." if cand.get("finishReason") == "MAX_TOKENS" else ""
+    return text.strip(), warn
+
+
+def transcribe_audio(key, model, name, data, fallback="", on_status=None):
+    """Audio bytes -> (transcript text, warning). Retries busy errors, then tries the fallback model."""
+    import time
+    say = on_status or (lambda m: None)
+    mime = audio_mime(name)
+    models = [model] + ([fallback] if fallback and fallback != model else [])
+    uploaded, last = {}, None
+    try:
+        for mi, m in enumerate(models):
+            for attempt in range(len(_WAITS) + 1):
+                try:
+                    text, warn = _transcribe_once(key, m, name, data, mime, say, uploaded)
+                    return text, warn + (f"\nNote: {models[0]} was busy, so {m} transcribed {name}." if mi else "")
+                except GeminiError as e:
+                    if e.status not in _RETRY_STATUS:
+                        raise
+                    last = e
+                    if attempt < len(_WAITS):
+                        say(f"{m} is busy (error {e.status or 'network'}). Retrying in {_WAITS[attempt]}s...")
+                        time.sleep(_WAITS[attempt])
+            if mi + 1 < len(models):
+                say(f"{m} still busy. Trying {models[mi + 1]}...")
+        raise GeminiError(last.status, f"{last.args[0].split(': ', 1)[-1]} (still failing after retries. Try again in a few minutes.)")
+    finally:
+        if uploaded.get("name"):                 # tidy up the uploaded copy on Google's side
+            try:
+                requests.delete(f"{API_BASE}/{uploaded['name']}", headers={"x-goog-api-key": key}, timeout=20)
+            except requests.RequestException:
+                pass
+
+
+def transcribe_many(key, model, items, fallback="", on_status=None):
+    """items = [(name, bytes)] -> one combined transcript (files in name order, blank line between)."""
+    say = on_status or (lambda m: None)
+    parts, warns = [], ""
+    items = sorted(items, key=lambda x: x[0].lower())
+    for i, (name, data) in enumerate(items, 1):
+        prefix = f"[{i}/{len(items)}] " if len(items) > 1 else ""
+        text, warn = transcribe_audio(key, model, name, data, fallback, lambda m, p=prefix: say(p + m))
+        parts.append(text)
+        warns += warn
+    return "\n\n".join(parts), warns
+
+
 def strip_fence(text):
     m = re.search(r"```[a-zA-Z]*\n(.*?)```", text, re.S)
     return (m.group(1) if m else text).strip("\n")
@@ -1247,6 +1385,50 @@ def run_gui():
             t_raw.delete("1.0", "end")
             t_raw.insert("1.0", txt)
     ttk.Button(rb, text="Load file...", command=load_txt).pack(side="left")
+
+    def transcribe_files(paths):
+        k = get_key(key_var.get())
+        if not k:
+            return messagebox.showwarning("API key", "Enter your Gemini API key at the top first.")
+        if not paths:
+            return messagebox.showinfo("Audio", "No audio files found.")
+        total = sum(os.path.getsize(p) for p in paths) / 1048576
+        if not messagebox.askyesno("Transcribe audio", f"Transcribe {len(paths)} audio file(s), {total:.1f} MB, with "
+                                   f"{model_var.get().strip()}?\n\nThe audio is sent to Google's Gemini API using your key "
+                                   "(free-tier keys may be used by Google to improve its products)."):
+            return
+        save_cfg()
+        status.set("Transcribing audio... (long recordings can take a few minutes)")
+
+        def work():
+            try:
+                items = [(os.path.basename(p), Path(p).read_bytes()) for p in paths]
+                text, warn = transcribe_many(k, model_var.get().strip(), items, fallback_var.get().strip(),
+                                             lambda m: root.after(0, lambda m=m: status.set(m)))
+
+                def done():
+                    cur = t_raw.get("1.0", "end").strip()
+                    t_raw.delete("1.0", "end")
+                    t_raw.insert("1.0", (cur + "\n\n" if cur else "") + text)
+                    nb.select(t_raw)
+                    status.set("Audio transcribed into tab 1. Read it through (names, numbers), fix anything, then Process." + warn)
+                root.after(0, done)
+            except Exception as e:
+                err = str(e)
+                root.after(0, lambda: (status.set("Transcription failed."), messagebox.showerror("Transcribe audio", err)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def pick_audio_files():
+        ps = filedialog.askopenfilenames(title="Choose audio file(s)", filetypes=[("Audio", AUDIO_TYPES), ("All files", "*.*")])
+        if ps:
+            transcribe_files(list(ps))
+
+    def pick_audio_folder():
+        d = filedialog.askdirectory(title="Choose a folder of audio files")
+        if d:
+            transcribe_files([str(p) for p in sorted(Path(d).iterdir()) if p.is_file() and is_audio(p.name)])
+    ttk.Button(rb, text="Transcribe audio file(s)...", command=pick_audio_files).pack(side="left", padx=(14, 4))
+    ttk.Button(rb, text="Transcribe audio folder...", command=pick_audio_folder).pack(side="left")
 
     bot = ttk.LabelFrame(root, text="Output", padding=6)
     bot.pack(fill="x", padx=8, pady=4)
