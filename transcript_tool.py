@@ -334,9 +334,88 @@ def transcribe_many(key, model, items, fallback="", on_status=None):
     return "\n\n".join(parts), warns
 
 
+# ------------------------------------------------------------------ cost estimate
+AUDIO_TOKENS_PER_SEC = 32      # Gemini counts audio at 32 tokens per second
+TOKENS_PER_WORD = 1.35
+WORDS_PER_MIN = 140            # dictation pace
+PROMPT_TOKENS = 5000           # system prompt + macros text sent with every Process call
+
+
+# USD per 1M tokens: (audio in, text in, output, note). None = not on Google's public pricing page when checked: enter your own.
+MODEL_PRICES = {
+    "gemini-3.5-flash":                (1.50, 1.50, 9.00, "Google pricing page (one input price for all types)"),
+    "gemini-3.1-flash-lite":           (0.50, 0.25, 1.50, "Google pricing page"),
+    "gemini-3.1-flash-lite-preview":   (0.50, 0.25, 1.50, "Same as 3.1 Flash-Lite on Google's page"),
+    "gemini-3.6-flash":                (None, None, None, "Price not found on the public page: enter yours"),
+    "google 3.5 transcribe":           (None, None, None, "Price not found on the public page: enter yours"),
+    "google 4 hydrogen":               (None, None, None, "Price not found on the public page: enter yours"),
+}
+
+
+def estimate_cost(minutes, tr_audio_in, tr_out, pr_in, pr_out, same_model=False):
+    """Prices are USD per 1M tokens. Returns dict of token counts and USD for transcribe, process and total.
+    Transcribe: audio in + text out. Process: (prompt + transcript) in + formatted list out (about the same size as the transcript)."""
+    audio_tok = minutes * 60 * AUDIO_TOKENS_PER_SEC
+    text_tok = minutes * WORDS_PER_MIN * TOKENS_PER_WORD
+    c_tr = (audio_tok * tr_audio_in + text_tok * tr_out) / 1e6
+    c_pr = ((PROMPT_TOKENS + text_tok) * pr_in + text_tok * pr_out) / 1e6
+    return {"audio_tokens": int(audio_tok), "text_tokens": int(text_tok), "transcribe": c_tr, "process": c_pr, "total": c_tr + c_pr}
+
+
 def strip_fence(text):
     m = re.search(r"```[a-zA-Z]*\n(.*?)```", text, re.S)
     return (m.group(1) if m else text).strip("\n")
+
+
+# ------------------------------------------------------------------ guarded processing (chunks + retry when words go missing)
+CHUNK_WORDS = 1500        # transcripts longer than ~2000 words are processed in pieces of about this size
+_LOSS_RETRY = 15.0        # % of words missing that triggers a retry of that piece
+
+
+def split_chunks(raw, size=CHUNK_WORDS):
+    words = len(raw.split())
+    if words <= size * 4 // 3:
+        return [raw]
+    sents = re.split(r"(?<=[.!?])\s+", raw.strip())
+    chunks, cur, n = [], [], 0
+    for sn in sents:
+        w = len(sn.split())
+        if cur and n + w > size:
+            chunks.append(" ".join(cur))
+            cur, n = [], 0
+        cur.append(sn)
+        n += w
+    if cur:
+        chunks.append(" ".join(cur))
+    return chunks
+
+
+def process_gemini(key, model, system_prompt, raw, fallback="", on_status=None):
+    """-> (list_text, warnings, model_outputs). Long transcripts go in pieces. A piece that comes back with many words
+    missing is retried (same model, then the fallback model) and the most complete answer is kept."""
+    say = on_status or (lambda m: None)
+    chunks = split_chunks(raw)
+    parts, outs, warns = [], [], ""
+    for i, ch in enumerate(chunks, 1):
+        tag = f"part {i} of {len(chunks)}: " if len(chunks) > 1 else ""
+        tries = [model, model] + ([fallback] if fallback and fallback != model else [])
+        best, best_loss = None, 1e9
+        for ti, m in enumerate(tries):
+            say(f"{tag}processing with {m}..." if ti == 0 else f"{tag}output looks incomplete ({best_loss:.0f}% of words missing). Retrying with {m}...")
+            text, w = call_gemini(key, m, system_prompt, ch, "", say)
+            outs.append(f"--- {tag or 'response '}try {ti + 1} ({m}) ---\n{text}")
+            lst = strip_fence(text)
+            _, _, no, na = compare(ch, lst)
+            loss = fidelity(ch, no, na)[0]
+            if loss < best_loss:
+                best, best_loss, bw = lst, loss, w
+            if best_loss <= _LOSS_RETRY:
+                break
+        parts.append(best)
+        warns += bw
+        if best_loss > _LOSS_RETRY:
+            warns += f"\nWARNING: {tag or 'the result'}still has about {best_loss:.0f}% of the words missing after retries. Check tab 3 and try another model."
+    return "\n".join(p.strip("\n") for p in parts), warns, "\n\n".join(outs)
 
 
 # ------------------------------------------------------------------ parsing the list
@@ -1492,9 +1571,8 @@ def run_gui():
 
         def work():
             try:
-                text, warn = call_gemini(k, model_var.get().strip(), sp, raw, fallback_var.get().strip(),
-                                         lambda m: root.after(0, lambda m=m: status.set(m)))
-                lst = strip_fence(text)
+                lst, warn, _outs = process_gemini(k, model_var.get().strip(), sp, raw, fallback_var.get().strip(),
+                                                  lambda m: root.after(0, lambda m=m: status.set(m)))
                 if do_reorder:
                     lst = reorder_for(used_job, lst)
                 om, ad, no, na = compare(raw, lst)
