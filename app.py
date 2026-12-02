@@ -2,7 +2,6 @@
 import io
 import json
 import os
-from pathlib import Path
 
 import streamlit as st
 
@@ -87,41 +86,6 @@ def _save_all():
 if "rules" not in st.session_state or "kws" not in st.session_state:
     _boot()
 ver = st.session_state.get("ver", 0)
-
-# ---- work-in-progress draft: survives refresh, sleep and reconnects (single-user app)
-DRAFT = Path(__file__).parent / "draft.json"
-_DRAFT_KEYS = ["raw", "list", "list_edit", "raw_used", "check", "job_used", "local", "review"]
-
-
-def _save_draft():
-    try:
-        d = {k: st.session_state[k] for k in _DRAFT_KEYS if k in st.session_state}
-        DRAFT.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
-    except Exception:
-        pass
-
-
-def _clear_draft():
-    for k in _DRAFT_KEYS:
-        st.session_state.pop(k, None)
-    try:
-        DRAFT.unlink()
-    except OSError:
-        pass
-
-
-if "draft_loaded" not in st.session_state:
-    st.session_state["draft_loaded"] = True
-    if DRAFT.exists() and "list" not in st.session_state and not st.session_state.get("raw"):
-        try:
-            d = json.loads(DRAFT.read_text(encoding="utf-8"))
-            for k, v in d.items():
-                st.session_state[k] = tuple(v) if k == "check" else v
-            if d.get("raw") or d.get("list"):
-                st.session_state["draft_restored"] = True
-        except Exception:
-            pass
-st.sidebar.button("Clear saved transcript and list", on_click=_clear_draft)
 
 with st.sidebar.expander("Replacement words"):
     which = st.radio("Edit list for", ["Normal", "Pearl"], horizontal=True, key="rules_which").lower()
@@ -208,59 +172,7 @@ if tf is not None and st.session_state.get("_tr_loaded") != (tf.name, tf.size):
         st.session_state["_tr_loaded"] = (tf.name, tf.size)
     except Exception as e:
         st.error(f"Could not read that file: {e}")
-with st.expander("Or transcribe audio with Gemini (uses the same API key)"):
-    auds = st.file_uploader("Audio file(s): mp3, wav, m4a, aac, ogg, flac, aiff, webm, mp4, amr", type=[e.lstrip(".") for e in t.AUDIO_EXTS],
-                            accept_multiple_files=True, key="aud_up")
-    st.caption("Audio is sent to Google's Gemini API with your key. Files over about 12 MB are uploaded via the Files API and deleted afterwards. "
-               "Streamlit's default upload limit is 200 MB per file.")
-    if st.button("Transcribe audio into the box below", disabled=not auds):
-        if not key:
-            st.error("GEMINI_API_KEY is not set. Add it under the app's Secrets.")
-        else:
-            try:
-                with st.spinner("Transcribing... long recordings can take a few minutes"):
-                    ph = st.empty()
-                    txt, warn = t.transcribe_many(key, model.strip(), [(a.name, a.getvalue()) for a in auds],
-                                                  secret("GEMINI_FALLBACK_MODEL", "gemini-3.6-flash"), lambda m: ph.info(m))
-                    ph.empty()
-                cur = st.session_state.get("raw", "").strip()
-                st.session_state["raw"] = (cur + "\n\n" if cur else "") + txt
-                st.session_state["aud_msg"] = "Audio transcribed into the Raw transcript box. Read it through, fix names and numbers, then Process." + warn
-                st.rerun()
-            except Exception as e:
-                st.error(str(e))
-    if st.session_state.get("aud_msg"):
-        st.success(st.session_state.pop("aud_msg"))
-with st.expander("Cost calculator (audio + processing)"):
-    st.caption("Prices are USD per 1 million tokens. Pick the model for each step; prices fill in where Google publishes them. "
-               "For any model marked 'enter yours', type the price from your Google AI Studio / billing page. Free tier = $0.")
-    names = list(t.MODEL_PRICES)
-    c1, c2 = st.columns(2)
-    def _pick(col, label, default, kind):
-        with col:
-            st.markdown(f"**{label}**")
-            m = st.selectbox("Model", names, index=names.index(default), key=f"cm_{kind}")
-            a_in, t_in, o, note = t.MODEL_PRICES[m]
-            st.caption(note)
-            if kind == "tr":
-                pa = st.number_input("Audio input $/1M", value=float(a_in or 0), step=0.05, key=f"pa_{m}")
-                po = st.number_input("Text output $/1M", value=float(o or 0), step=0.05, key=f"po_{kind}_{m}")
-                return pa, po
-            pi = st.number_input("Text input $/1M", value=float(t_in or 0), step=0.05, key=f"pi_{m}")
-            po = st.number_input("Text output $/1M", value=float(o or 0), step=0.05, key=f"po_{kind}_{m}")
-            return pi, po
-    p_a, p_o1 = _pick(c1, "Step 1: transcribe audio", "gemini-3.1-flash-lite", "tr")
-    p_i2, p_o2 = _pick(c2, "Step 2: process transcript", "gemini-3.1-flash-lite", "pr")
-    mins = st.number_input("Audio minutes per job", value=60, min_value=1, key="p_min")
-    jobs = st.number_input("Jobs per month", value=40, min_value=1, key="p_jobs")
-    cc = t.estimate_cost(mins, p_a, p_o1, p_i2, p_o2)
-    st.write(f"Per job: transcribe **${cc['transcribe']:.3f}** + process **${cc['process']:.3f}** = **${cc['total']:.3f}**"
-             f"  |  Per month ({jobs} jobs): **${cc['total'] * jobs:.2f}**")
-    st.caption(f"Assumes {cc['audio_tokens']:,} audio tokens (32/sec) and about {cc['text_tokens']:,} text tokens per job. "
-               "A busy model that falls back to another one is billed at the fallback's price.")
-if st.session_state.pop("draft_restored", False):
-    st.info("Restored your last transcript and list (the page had been refreshed or the app restarted).")
-raw = st.text_area("Raw transcript", height=300, key="raw", on_change=_save_draft)
+raw = st.text_area("Raw transcript", height=300, key="raw")
 
 if st.button("1. Process transcript", type="primary"):
     if not raw.strip():
@@ -268,7 +180,6 @@ if st.button("1. Process transcript", type="primary"):
     elif method.startswith("Local"):
         lst, review = t.process_local(raw, job.lower(), reorder)
         st.session_state["list"] = lst
-        st.session_state["list_edit"] = lst
         st.session_state["job_used"] = job.lower()
         st.session_state["check"] = t.compare(raw, lst)
         st.session_state["raw_used"] = raw
@@ -282,14 +193,13 @@ if st.button("1. Process transcript", type="primary"):
         try:
             with st.spinner("Processing with Gemini..."):
                 ph = st.empty()
-                lst, warn, outs = t.process_gemini(key, model.strip(), sp, raw, secret("GEMINI_FALLBACK_MODEL", "gemini-3.6-flash"),
-                                                   lambda m: ph.info(m))
+                text, warn = t.call_gemini(key, model.strip(), sp, raw, secret("GEMINI_FALLBACK_MODEL", "gemini-3.6-flash"),
+                                           lambda m: ph.info(m))
                 ph.empty()
-            st.session_state["model_out"] = outs
+            lst = t.strip_fence(text)
             if reorder:
                 lst = t.reorder_for(job.lower(), lst)
             st.session_state["list"] = lst
-            st.session_state["list_edit"] = lst
             st.session_state["job_used"] = job.lower()
             st.session_state["check"] = t.compare(raw, lst)
             st.session_state["raw_used"] = raw
@@ -300,11 +210,9 @@ if st.button("1. Process transcript", type="primary"):
         except Exception as e:
             st.error(str(e))
 
-_save_draft() if "list" in st.session_state else None
 if "list" in st.session_state:
-    st.session_state.setdefault("list_edit", st.session_state["list"])
     st.subheader("2. Formatted list (editable)")
-    lst = st.text_area("List", height=400, key="list_edit", label_visibility="collapsed", on_change=_save_draft)
+    lst = st.text_area("List", st.session_state["list"], height=400, key="list_edit", label_visibility="collapsed")
     om, ad, no, na = st.session_state["check"]
     po, pa, flag = t.fidelity(st.session_state.get("raw_used", ""), no, na)
     if st.session_state.get("local"):
@@ -318,9 +226,6 @@ if "list" in st.session_state:
                    "The model may have changed your transcript. Review the check below or try a stronger model.")
     elif st.session_state.get("raw_used") and not st.session_state.get("local"):
         st.caption(f"Looks faithful: {po:.1f}% of words missing, {pa:.1f}% added.")
-    if st.session_state.get("model_out"):
-        with st.expander("What the model actually returned (for troubleshooting)"):
-            st.text(st.session_state["model_out"][:20000])
     with st.expander(f"Omitted / added check ({no} possibly omitted, {na} possibly added)"):
         st.write(f"**Possibly omitted** (fillers, tags and self-corrections are expected): {om or 'none'}")
         st.write(f"**Possibly added** (AU spelling and brand fixes are expected): {ad or 'none'}")
