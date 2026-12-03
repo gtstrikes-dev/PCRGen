@@ -12,7 +12,7 @@ Explicit Corrections: ONLY when the speaker clearly says so ("go back to", "forg
 
 Consolidate: Group similar items (e.g., multiple windows) under one line entry, using the speaker's numbering in the text. Group doors + frames/hardware; Sinks/Showers + taps/drains.
 
-Placements: Doorstops group with Walls or Skirting. Splashbacks group with Walls (for Bath group with bath). Robes/Pantries/Linen are items, NOT separate rooms. Pool Area MUST be a separate room header.
+Placements: Doorstops group with Walls or Skirting. Splashbacks are ALWAYS their own separate item named Splashback, never grouped with Walls and never put in the Walls description (in a Bathroom, a splashback by the bath may group with the Bath). Place the Splashback item where the speaker says it, and keep its description as spoken. Robes/Pantries/Linen are items, NOT separate rooms. Pool Area MUST be a separate room header.
 
 Sub-Areas (MANDATORY): When the speaker asks for an area or section to be kept under a room (e.g. "keep this area under Sunken Lounge. Bar area, then floor covering, walls..."), treat that area exactly like a Robe: put it inside the named room (not as its own room) as ONE single item named after the area (e.g. "Bar Area"), and list everything the speaker then describes for it (floor coverings, walls, cornice, ceiling, lights, points, etc.) inside that one item's description, in the order spoken, until the speaker starts a new room or another Robe/Pantry/Linen Cupboard/area. Do not split its contents into separate items. Do not put a # on it just because of this instruction.
 
