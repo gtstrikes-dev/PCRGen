@@ -474,7 +474,7 @@ MODEL_PRICES = {
     "gemini-3.1-flash-lite-preview":   (0.50, 0.25, 1.50, "Same as 3.1 Flash-Lite on Google's page"),
     "gemini-3.6-flash":                (None, None, None, "Price not found on the public page: enter yours"),
     "google 3.5 transcribe":           (None, None, None, "Price not found on the public page: enter yours"),
-    "google 4 hydrogen":               (None, None, None, "Price not found on the public page: enter yours"),
+    "gemini-4-hydrogen":               (1.50, 1.50, 7.50, "Google launch post: $1.50 in / $7.50 out (output includes thinking). Audio rate not listed separately"),
 }
 
 
@@ -497,7 +497,7 @@ def strip_fence(text):
 
 
 # ------------------------------------------------------------------ guarded processing (chunks + retry when words go missing)
-CHUNK_WORDS = 1500        # transcripts longer than ~2000 words are processed in pieces of about this size
+CHUNK_WORDS = 6000        # only transcripts over about 8000 words are processed in pieces of about this size
 _LOSS_RETRY = 15.0        # % of words missing that triggers a retry of that piece
 
 
@@ -544,7 +544,8 @@ def process_gemini(key, model, system_prompt, raw, fallback="", on_status=None):
         warns += bw
         if best_loss > _LOSS_RETRY:
             warns += f"\nWARNING: {tag or 'the result'}still has about {best_loss:.0f}% of the words missing after retries. Check tab 3 and try another model."
-    return "\n".join(p.strip("\n") for p in parts), warns, "\n\n".join(outs)
+    joined, note = dedupe_list("\n".join(p.strip("\n") for p in parts))
+    return place_splashback(joined), warns + (("\n" + note) if note else ""), "\n\n".join(outs)
 
 
 # ------------------------------------------------------------------ parsing the list
@@ -779,8 +780,108 @@ def reorder_normal(text):
     return "\n".join(out)
 
 
+# ------------------------------------------------------------------ repeat clean-up + splashback placement (run on the finished list)
+_NORM = lambda x: re.sub(r"[^a-z0-9 ]", "", x.lower().lstrip("# ")).strip()
+_KEEP_SEPARATE = re.compile(r"robe|pantry|linen|cupboard|bedroom|area")
+
+
+def _sents(desc):
+    return [x for x in re.split(r"(?<=[.!?])\s+", desc.strip()) if x]
+
+
+def _dedupe_sents(sents, seen=None):
+    seen = set() if seen is None else seen
+    out, prev = [], None
+    for sn in sents:
+        k = _NORM(sn)
+        if k and (k == prev or (len(k.split()) >= 3 and k in seen)):    # same sentence twice in a row, or a longer one repeated
+            continue
+        prev = k
+        seen.add(k)
+        out.append(sn)
+    return out
+
+
+def dedupe_list(text):
+    """Cleans repeats in a finished list. Per room: an identical row is dropped, two rows with the same item name are merged into
+    one (first position), and a sentence repeated word for word inside one row is kept once. Robes, pantries, cupboards and areas
+    are never merged. -> (clean list text, short note or '')."""
+    out, room_rows, notes = [], [], {"rows": 0, "merged": 0, "sents": 0}
+
+    def flush():
+        idx, exact = {}, set()
+        for ln in room_rows:
+            if "\t" not in ln:
+                out.append(ln)
+                continue
+            name, desc = ln.split("\t", 1)
+            nk, dk = _NORM(name), _NORM(desc)
+            if (nk, dk) in exact:
+                notes["rows"] += 1
+                continue
+            exact.add((nk, dk))
+            if nk in idx and not _KEEP_SEPARATE.search(nk):
+                j = idx[nk]
+                pn, pd = out[j].split("\t", 1)
+                have = {_NORM(x) for x in _sents(pd)}
+                add = [x for x in _sents(desc) if _NORM(x) not in have or len(_NORM(x).split()) < 3]
+                out[j] = pn + "\t" + (pd.rstrip() + (" " + " ".join(add) if add else ""))
+                notes["merged"] += 1
+                continue
+            sents = _sents(desc)
+            clean = _dedupe_sents(sents)
+            notes["sents"] += len(sents) - len(clean)
+            idx.setdefault(nk, len(out))
+            out.append(name + "\t" + " ".join(clean))
+        room_rows.clear()
+
+    for ln in text.replace("\r", "").split("\n"):
+        if ln.strip() and "\t" not in ln:      # a room heading starts a new block
+            flush()
+            room_rows.append(ln)
+            out_start = True
+            continue
+        room_rows.append(ln)
+    flush()
+    bits = []
+    if notes["rows"]:
+        bits.append(f"{notes['rows']} identical repeated row(s) removed")
+    if notes["merged"]:
+        bits.append(f"{notes['merged']} row(s) with a repeated item name merged into the first")
+    if notes["sents"]:
+        bits.append(f"{notes['sents']} sentence(s) repeated word for word within a row removed")
+    return "\n".join(out), ("Repeat clean-up: " + "; ".join(bits) + ".") if bits else ""
+
+
+def place_splashback(text):
+    """Moves each Splashback row to sit straight after Bench Top (kitchen), or straight after Walls when the room has no Bench Top."""
+    blocks, cur = [], []
+    for ln in text.replace("\r", "").split("\n"):
+        if ln.strip() and "\t" not in ln:
+            blocks.append(cur)
+            cur = [ln]
+        else:
+            cur.append(ln)
+    blocks.append(cur)
+    out = []
+    for b in blocks:
+        name = lambda ln: ln.split("\t", 1)[0].strip().lower() if "\t" in ln else ""
+        sp = [ln for ln in b if re.match(r"splash ?backs?\b", name(ln))]
+        if sp:
+            rest = [ln for ln in b if ln not in sp or sp.count(ln) > 1 and False]
+            rest = [ln for ln in b if not re.match(r"splash ?backs?\b", name(ln))]
+            tgt = [i for i, ln in enumerate(rest) if re.match(r"bench ?tops?\b", name(ln))]
+            if not tgt:
+                tgt = [i for i, ln in enumerate(rest) if re.match(r"walls?\b", name(ln))]
+            if tgt:
+                k = tgt[-1] + 1
+                b = rest[:k] + sp + rest[k:]
+        out.extend(b)
+    return "\n".join(out)
+
+
 def reorder_for(used_job, text):
-    return reorder_pearl(text) if used_job == "pearl" else reorder_normal(text)
+    return place_splashback(reorder_pearl(text) if used_job == "pearl" else reorder_normal(text))
 
 
 # ------------------------------------------------------------------ macro 1: FormatText
@@ -1035,6 +1136,8 @@ def process_local(raw, used_job, do_reorder):
     """Rules-based tidy-up, no AI. -> (list_text, review_text). Same list format as the Gemini step."""
     import local_parser
     lst, review = local_parser.local_parse(raw, used_job)
+    lst, _note = dedupe_list(lst)
+    lst = place_splashback(lst)
     if do_reorder:
         lst = reorder_for(used_job, lst)
     lines = []
