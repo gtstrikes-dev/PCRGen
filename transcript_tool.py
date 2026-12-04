@@ -545,7 +545,7 @@ def process_gemini(key, model, system_prompt, raw, fallback="", on_status=None):
         if best_loss > _LOSS_RETRY:
             warns += f"\nWARNING: {tag or 'the result'}still has about {best_loss:.0f}% of the words missing after retries. Check tab 3 and try another model."
     joined, note = dedupe_list("\n".join(p.strip("\n") for p in parts))
-    return place_splashback(joined), warns + (("\n" + note) if note else ""), "\n\n".join(outs)
+    return place_splashback(numerals_in_list(joined)), warns + (("\n" + note) if note else ""), "\n\n".join(outs)
 
 
 # ------------------------------------------------------------------ parsing the list
@@ -854,7 +854,7 @@ def dedupe_list(text):
 
 
 def place_splashback(text):
-    """Moves each Splashback row to sit straight after Bench Top (kitchen), or straight after Walls when the room has no Bench Top."""
+    """Moves each Splashback row to sit straight after Walls. If the room has no Walls row it goes after Bench Top instead."""
     blocks, cur = [], []
     for ln in text.replace("\r", "").split("\n"):
         if ln.strip() and "\t" not in ln:
@@ -868,15 +868,51 @@ def place_splashback(text):
         name = lambda ln: ln.split("\t", 1)[0].strip().lower() if "\t" in ln else ""
         sp = [ln for ln in b if re.match(r"splash ?backs?\b", name(ln))]
         if sp:
-            rest = [ln for ln in b if ln not in sp or sp.count(ln) > 1 and False]
             rest = [ln for ln in b if not re.match(r"splash ?backs?\b", name(ln))]
-            tgt = [i for i, ln in enumerate(rest) if re.match(r"bench ?tops?\b", name(ln))]
+            tgt = [i for i, ln in enumerate(rest) if re.match(r"walls?\b", name(ln))]
             if not tgt:
-                tgt = [i for i, ln in enumerate(rest) if re.match(r"walls?\b", name(ln))]
+                tgt = [i for i, ln in enumerate(rest) if re.match(r"bench ?tops?\b", name(ln))]
             if tgt:
                 k = tgt[-1] + 1
                 b = rest[:k] + sp + rest[k:]
         out.extend(b)
+    return "\n".join(out)
+
+
+# ------------------------------------------------------------------ digit words -> numerals (serial numbers, meter readings)
+_DW = {"zero": "0", "oh": "0", "nought": "0", "one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6",
+       "seven": "7", "eight": "8", "nine": "9"}
+_MULT = {"double": 2, "triple": 3, "quadruple": 4}
+_DIGIT_RUN = re.compile(r"\b(?:(?:double|triple|quadruple)\s+)?(?:zero|oh|nought|one|two|three|four|five|six|seven|eight|nine)"
+                        r"(?:[\s-]+(?:(?:double|triple|quadruple)\s+)?(?:zero|oh|nought|one|two|three|four|five|six|seven|eight|nine))+\b", re.I)
+
+
+def digits_to_numerals(desc):
+    """'zero six two double one' -> '06211'. Only runs of 3 or more spoken digits (or 2+ with double/triple) are changed,
+    so a count like 'One metal tap' is left alone."""
+    def conv(m):
+        toks = re.split(r"[\s-]+", m.group(0).lower())
+        out, mult, n = "", 1, 0
+        for w in toks:
+            if w in _MULT:
+                mult = _MULT[w]
+                continue
+            out += _DW[w] * mult
+            n += mult
+            mult = 1
+        if len(toks) < 3 and not any(w in _MULT for w in toks):
+            return m.group(0)
+        return out
+    return _DIGIT_RUN.sub(conv, desc)
+
+
+def numerals_in_list(text):
+    out = []
+    for ln in text.replace("\r", "").split("\n"):
+        if "\t" in ln:
+            name, desc = ln.split("\t", 1)
+            ln = name + "\t" + digits_to_numerals(desc)
+        out.append(ln)
     return "\n".join(out)
 
 
@@ -1137,7 +1173,7 @@ def process_local(raw, used_job, do_reorder):
     import local_parser
     lst, review = local_parser.local_parse(raw, used_job)
     lst, _note = dedupe_list(lst)
-    lst = place_splashback(lst)
+    lst = place_splashback(numerals_in_list(lst))
     if do_reorder:
         lst = reorder_for(used_job, lst)
     lines = []

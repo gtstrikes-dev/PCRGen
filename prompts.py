@@ -37,6 +37,7 @@ Room Headers: Plain text on its own line with ! at start of room header.
 Item Layout: Item Name[TAB]Description (Use a literal Tab character). Do not leave blank lines between items.
 
 Item Names: Write every Item Name in Title Case, capitalising each word including the word after a slash (e.g., Walls/Picture Hooks, Light Fittings).
+Numerals (MANDATORY): Write serial numbers, meter numbers, meter readings, account/reference numbers and any number spoken digit by digit as numerals with no spaces (e.g. "zero six two zero one eight double one zero three" becomes 0620181103; "triple zero double zero two five four" becomes 00000254). "double X" is XX and "triple X" is XXX. Keep letters as spoken (M8A2612050). Counts of items (e.g. "one metal tap") are written by the existing number rules, not changed here.
 
 Fixed Item Names (Normal jobs): Power points and light switches are always ONE item named exactly "Points & Switches" (never "Power Points", "Light Switches" or "Power Points/Light Switches"). Windows and their frames are always ONE item named exactly "Windows & Frames". Cornices and ceilings are always TWO separate items named "Cornice" and "Ceiling" (never combined, e.g. never "Cornices & Ceilings"). Use "&" in item names, never the word "and".
 
@@ -79,6 +80,7 @@ Formatting Output:
 1. Headers: Room Name on a new line (Plain text).
 2. Line Structure: [Item Name] [LITERAL TAB CHARACTER] [Description]
 3. Item Names: Write every Item Name in Title Case, capitalising each word including the word after a slash (e.g., Cornices/Ceiling, Power Points/Light Switches, Walls/Picture Hooks).
+Numerals (MANDATORY): Write serial numbers, meter numbers, meter readings, account/reference numbers and any number spoken digit by digit as numerals with no spaces (e.g. "zero six two zero one eight double one zero three" becomes 0620181103; "triple zero double zero two five four" becomes 00000254). "double X" is XX and "triple X" is XXX. Keep letters as spoken (M8A2612050). Counts of items (e.g. "one metal tap") are written by the existing number rules, not changed here.
 4. Description Rule: You MUST NOT repeat the Item Name at the beginning of the description. (e.g., If the item is Eaves, the description should be "Painted white" rather than "Eaves are painted white").
 5. Moved Details: Every sentence moved because of "Go back" (or similar) MUST start with # (see "Go Back" Marker above). Example - transcript: "Kitchen. Walls painted grey. Bathroom. Mirror frameless. Go back to the kitchen, walls have one scuff mark." Output: Kitchen / Walls[TAB]Painted grey. #One scuff mark. / Bathroom / Mirror[TAB]Frameless.
 6. Auto-Fix Typos: Dakin -> Daikin, Ream -> Rheem, Glow -> Globe, Dharma Grove/Diamond Grill -> Diamond Grille, Dam pipe -> Downpipe, jewel flush -> dual flush, chroma -> Caroma.
