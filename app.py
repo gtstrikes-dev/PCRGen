@@ -291,7 +291,7 @@ if st.button("1. Process transcript", type="primary"):
             with st.spinner("Processing with Gemini..."):
                 ph = st.empty()
                 lst, warn, outs = t.process_gemini(key, model.strip(), sp, raw, secret("GEMINI_FALLBACK_MODEL", "gemini-3.6-flash"),
-                                                   lambda m: ph.info(m))
+                                                   lambda m: ph.info(m), job=job.lower())
                 ph.empty()
             st.session_state["model_out"] = outs
             if reorder:
@@ -335,7 +335,7 @@ if "list" in st.session_state:
 
     def _tidy():
         cleaned, note = t.dedupe_list(st.session_state["list_edit"])
-        st.session_state["list_edit"] = t.place_splashback(cleaned)
+        st.session_state["list_edit"] = cleaned if st.session_state.get("job_used") == "pearl" else t.place_splashback(cleaned)
         st.session_state["tidy_note"] = note or "Nothing to tidy: no repeated rooms or rows found."
         _save_draft()
     st.button("Tidy list: join repeated room headings and repeated rows", on_click=_tidy,

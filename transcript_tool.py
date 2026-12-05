@@ -519,7 +519,7 @@ def split_chunks(raw, size=CHUNK_WORDS):
     return chunks
 
 
-def process_gemini(key, model, system_prompt, raw, fallback="", on_status=None):
+def process_gemini(key, model, system_prompt, raw, fallback="", on_status=None, job="normal"):
     """-> (list_text, warnings, model_outputs). Long transcripts go in pieces. A piece that comes back with many words
     missing is retried (same model, then the fallback model) and the most complete answer is kept."""
     say = on_status or (lambda m: None)
@@ -554,7 +554,8 @@ def process_gemini(key, model, system_prompt, raw, fallback="", on_status=None):
         if best_loss > _LOSS_RETRY:
             warns += f"\nWARNING: {tag or 'the result'}still has about {best_loss:.0f}% of the words missing after retries. Check tab 3 and try another model."
     joined, note = dedupe_list("\n".join(p.strip("\n") for p in parts))
-    return place_splashback(numerals_in_list(joined)), warns + (("\n" + note) if note else ""), "\n\n".join(outs)
+    fixed = numerals_in_list(joined)
+    return (fixed if job == "pearl" else place_splashback(fixed)), warns + (("\n" + note) if note else ""), "\n\n".join(outs)
 
 
 # ------------------------------------------------------------------ parsing the list
@@ -931,7 +932,7 @@ def numerals_in_list(text):
 
 
 def reorder_for(used_job, text):
-    return place_splashback(reorder_pearl(text) if used_job == "pearl" else reorder_normal(text))
+    return reorder_pearl(text) if used_job == "pearl" else place_splashback(reorder_normal(text))   # Pearl follows its reference order only
 
 
 # ------------------------------------------------------------------ macro 1: FormatText
@@ -1187,7 +1188,9 @@ def process_local(raw, used_job, do_reorder):
     import local_parser
     lst, review = local_parser.local_parse(raw, used_job)
     lst, _note = dedupe_list(lst)
-    lst = place_splashback(numerals_in_list(lst))
+    lst = numerals_in_list(lst)
+    if used_job != "pearl":
+        lst = place_splashback(lst)
     if do_reorder:
         lst = reorder_for(used_job, lst)
     lines = []
@@ -1865,7 +1868,7 @@ def run_gui():
         def work():
             try:
                 lst, warn, _outs = process_gemini(k, model_var.get().strip(), sp, raw, fallback_var.get().strip(),
-                                                  lambda m: root.after(0, lambda m=m: status.set(m)))
+                                                  lambda m: root.after(0, lambda m=m: status.set(m)), job=used_job)
                 if do_reorder:
                     lst = reorder_for(used_job, lst)
                 om, ad, no, na = compare(raw, lst)
