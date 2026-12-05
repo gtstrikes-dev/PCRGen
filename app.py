@@ -1,6 +1,7 @@
 """Streamlit web version (single user). Secrets: GEMINI_API_KEY, optional APP_PASSWORD."""
 import io
 import json
+import inspect
 import os
 from pathlib import Path
 
@@ -290,8 +291,11 @@ if st.button("1. Process transcript", type="primary"):
         try:
             with st.spinner("Processing with Gemini..."):
                 ph = st.empty()
+                _kw = {"job": job.lower()} if "job" in inspect.signature(t.process_gemini).parameters else {}
+                if not _kw:
+                    st.warning("transcript_tool.py in your repo is older than app.py. Upload the new transcript_tool.py too (both files come together in the zip).")
                 lst, warn, outs = t.process_gemini(key, model.strip(), sp, raw, secret("GEMINI_FALLBACK_MODEL", "gemini-3.6-flash"),
-                                                   lambda m: ph.info(m), job=job.lower())
+                                                   lambda m: ph.info(m), **_kw)
                 ph.empty()
             st.session_state["model_out"] = outs
             if reorder:
