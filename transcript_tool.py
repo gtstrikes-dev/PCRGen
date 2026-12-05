@@ -794,7 +794,7 @@ def _dedupe_sents(sents, seen=None):
     out, prev = [], None
     for sn in sents:
         k = _NORM(sn)
-        if k and (k == prev or (len(k.split()) >= 3 and k in seen)):    # same sentence twice in a row, or a longer one repeated
+        if k and k == prev:      # only the same sentence twice IN A ROW is dropped; a phrase repeated later (e.g. "Globes in working order.") is kept
             continue
         prev = k
         seen.add(k)
@@ -804,7 +804,7 @@ def _dedupe_sents(sents, seen=None):
 
 def dedupe_list(text):
     """Cleans repeats in a finished list. Per room: an identical row is dropped, two rows with the same item name are merged into
-    one (first position), and a sentence repeated word for word inside one row is kept once. Robes, pantries, cupboards and areas
+    one (first position), and a sentence repeated back to back inside one row is kept once (a phrase repeated later in the row is always kept). Robes, pantries, cupboards and areas
     are never merged. -> (clean list text, short note or '')."""
     out, room_rows, notes = [], [], {"rows": 0, "merged": 0, "sents": 0}
 
@@ -823,8 +823,7 @@ def dedupe_list(text):
             if nk in idx and not _KEEP_SEPARATE.search(nk):
                 j = idx[nk]
                 pn, pd = out[j].split("\t", 1)
-                have = {_NORM(x) for x in _sents(pd)}
-                add = [x for x in _sents(desc) if _NORM(x) not in have or len(_NORM(x).split()) < 3]
+                add = _sents(desc)       # every sentence of the second row is kept, in the order spoken
                 out[j] = pn + "\t" + (pd.rstrip() + (" " + " ".join(add) if add else ""))
                 notes["merged"] += 1
                 continue
@@ -849,7 +848,7 @@ def dedupe_list(text):
     if notes["merged"]:
         bits.append(f"{notes['merged']} row(s) with a repeated item name merged into the first")
     if notes["sents"]:
-        bits.append(f"{notes['sents']} sentence(s) repeated word for word within a row removed")
+        bits.append(f"{notes['sents']} sentence(s) repeated back to back removed")
     return "\n".join(out), ("Repeat clean-up: " + "; ".join(bits) + ".") if bits else ""
 
 
