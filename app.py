@@ -333,6 +333,15 @@ if "list" in st.session_state:
         st.write(f"**Possibly omitted** (fillers, tags and self-corrections are expected): {om or 'none'}")
         st.write(f"**Possibly added** (AU spelling and brand fixes are expected): {ad or 'none'}")
 
+    def _tidy():
+        cleaned, note = t.dedupe_list(st.session_state["list_edit"])
+        st.session_state["list_edit"] = t.place_splashback(cleaned)
+        st.session_state["tidy_note"] = note or "Nothing to tidy: no repeated rooms or rows found."
+        _save_draft()
+    st.button("Tidy list: join repeated room headings and repeated rows", on_click=_tidy,
+              help="Use this if the list was built in several runs and pasted together. Splashback is also moved after Walls.")
+    if st.session_state.get("tidy_note"):
+        st.info(st.session_state.pop("tidy_note"))
     st.subheader("3. Export")
     _tot = len((st.session_state.get("raw_used") or "").split())
     _got = len(lst.split())

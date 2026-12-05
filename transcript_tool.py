@@ -531,7 +531,16 @@ def process_gemini(key, model, system_prompt, raw, fallback="", on_status=None):
         best, best_loss = None, 1e9
         for ti, m in enumerate(tries):
             say(f"{tag}processing with {m}..." if ti == 0 else f"{tag}output looks incomplete ({best_loss:.0f}% of words missing). Retrying with {m}...")
-            text, w = call_gemini(key, m, system_prompt, ch, "", say)
+            sp_i = system_prompt
+            if i > 1 and parts:
+                heads = [x for x in parts[-1].split("\n") if x.strip() and "\t" not in x]
+                if heads:
+                    sp_i += (f"\n\nCONTINUATION: the transcript you are given is the NEXT PART of one long recording. The previous part ended in "
+                             f"the room \"{heads[-1].lstrip('!# ').strip()}\". Continue in that room: if the text carries on describing it, do NOT write "
+                             "its room heading again and do not repeat items already covered; only write a new room heading when the speaker moves to "
+                             "a different room. If the first words are a description with no item name, they belong to the last item of the previous part: "
+                             "write them under that same item name.")
+            text, w = call_gemini(key, m, sp_i, ch, "", say)
             outs.append(f"--- {tag or 'response '}try {ti + 1} ({m}) ---\n{text}")
             lst = strip_fence(text)
             _, _, no, na = compare(ch, lst)
@@ -806,7 +815,7 @@ def dedupe_list(text):
     """Cleans repeats in a finished list. Per room: an identical row is dropped, two rows with the same item name are merged into
     one (first position), and a sentence repeated back to back inside one row is kept once (a phrase repeated later in the row is always kept). Robes, pantries, cupboards and areas
     are never merged. -> (clean list text, short note or '')."""
-    out, room_rows, notes = [], [], {"rows": 0, "merged": 0, "sents": 0}
+    out, room_rows, notes = [], [], {"rows": 0, "merged": 0, "sents": 0, "rooms": 0}
 
     def flush():
         idx, exact = {}, set()
@@ -834,15 +843,21 @@ def dedupe_list(text):
             out.append(name + "\t" + " ".join(clean))
         room_rows.clear()
 
+    last_room = None
     for ln in text.replace("\r", "").split("\n"):
         if ln.strip() and "\t" not in ln:      # a room heading starts a new block
+            if _NORM(ln) == last_room:          # same room heading again straight away (list built in several runs): carry on in that room
+                notes["rooms"] += 1
+                continue
             flush()
             room_rows.append(ln)
-            out_start = True
+            last_room = _NORM(ln)
             continue
         room_rows.append(ln)
     flush()
     bits = []
+    if notes["rooms"]:
+        bits.append(f"{notes['rooms']} repeated room heading(s) joined into the room above")
     if notes["rows"]:
         bits.append(f"{notes['rows']} identical repeated row(s) removed")
     if notes["merged"]:
